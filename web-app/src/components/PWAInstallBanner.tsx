@@ -12,7 +12,7 @@ export function OfflineIndicator() {
       className="flex items-center justify-center gap-2 bg-[#B86A14] px-3 py-1.5 text-xs font-medium text-white"
     >
       <WifiOff className="h-3.5 w-3.5 shrink-0" />
-      <span>حالت آفلاین فعال است · تغییرات پس از اتصال همگام‌سازی می‌شوند</span>
+      <span>اتصال قطع است؛ برای حفاظت از اطلاعات تیم، نمایش و ثبت داده تا اتصال دوباره متوقف است.</span>
     </div>
   );
 }

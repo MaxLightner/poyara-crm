@@ -17,7 +17,7 @@ import type {
 } from '../src/types/crm.ts';
 import { canonicalIranPhone, PERSIAN_WEEKDAYS } from '../src/utils/persianParser.ts';
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+const DATA_DIR = path.resolve(process.env.POYARA_DATA_DIR || path.join(process.cwd(), 'data'));
 fs.mkdirSync(DATA_DIR, { recursive: true });
 const DB_PATH = path.join(DATA_DIR, 'poyara.db');
 
@@ -118,6 +118,7 @@ db.exec(`
     id TEXT PRIMARY KEY,
     contact_id TEXT,
     notebook_id TEXT,
+    project_id TEXT,
     kind TEXT NOT NULL DEFAULT 'sms_receipt',
     title TEXT NOT NULL DEFAULT '',
     amount_toman INTEGER,
@@ -132,6 +133,11 @@ db.exec(`
     created_at INTEGER NOT NULL
   );
 `);
+
+// Additive schema upgrade for the empty/local preview database. No live data is imported.
+if (!(db.prepare('PRAGMA table_info(receipts)').all() as Array<{name:string}>).some(c=>c.name==='project_id')) {
+  db.exec('ALTER TABLE receipts ADD COLUMN project_id TEXT');
+}
 
 const DEFAULT_WORKING_HOURS: WorkingHours = {
   enabled: false,
@@ -247,6 +253,7 @@ function rowToReceipt(row: Record<string, unknown>): ReceiptItem {
     id: String(row.id),
     contactId: row.contact_id ? String(row.contact_id) : null,
     notebookId: row.notebook_id ? String(row.notebook_id) : null,
+    projectId: row.project_id ? String(row.project_id) : null,
     kind: String(row.kind || 'sms_receipt') as ReceiptItem['kind'],
     title: String(row.title || ''),
     amountToman: row.amount_toman !== null && row.amount_toman !== undefined ? Number(row.amount_toman) : null,
@@ -349,12 +356,14 @@ export function upsertContact(
   const id = existing ? String(existing.id) : 'c-' + crypto.randomUUID().slice(0, 10);
   const syncId = existing ? String(existing.sync_id) : input.syncId || crypto.randomUUID();
 
-  const requestedNb = input.notebookId || (existing ? String(existing.notebook_id) : 'nb-building');
+  const requestedNb = input.notebookId || (existing ? String(existing.notebook_id) : '');
   const nbExists = db.prepare('SELECT id FROM notebooks WHERE id=?').get(requestedNb) as { id: string } | undefined;
-  const fallbackNb = (db.prepare('SELECT id FROM notebooks ORDER BY sort_order ASC LIMIT 1').get() as { id: string } | undefined)?.id || 'nb-building';
-  const notebookId = nbExists ? nbExists.id : fallbackNb;
+  if (!nbExists) throw new Error('دفترچه نامعتبر');
+  const notebookId = nbExists.id;
 
   const projectId = input.projectId !== undefined ? input.projectId : existing?.project_id ? String(existing.project_id) : null;
+
+  if (projectId && !db.prepare('SELECT id FROM projects WHERE id=? AND notebook_id=?').get(projectId,notebookId)) throw new Error('پروژه نامعتبر');
 
   const cleanPhone = input.phone !== undefined ? (canonicalIranPhone(input.phone) || input.phone.trim()) : String(existing?.phone || '');
   const cleanName = input.name !== undefined ? input.name.trim() : String(existing?.name || '');
@@ -388,6 +397,7 @@ export function upsertContact(
       cleanNote, cleanAddress, latitude, longitude, locationSource, JSON.stringify(workingHours),
       isIncomplete, now, now, id
     );
+    db.prepare('UPDATE receipts SET notebook_id=?, project_id=? WHERE contact_id=?').run(notebookId,projectId,id);
   } else {
     db.prepare(`
       INSERT INTO contacts (
@@ -413,8 +423,8 @@ export function upsertContact(
   // Inherit location to same-company teammates lacking coordinates
   if (cleanCompany && latitude !== null && longitude !== null) {
     db.prepare(
-      'UPDATE contacts SET latitude=?, longitude=?, location_source=? WHERE company_name=? AND latitude IS NULL AND longitude IS NULL'
-    ).run(latitude, longitude, 'inherited', cleanCompany);
+      'UPDATE contacts SET latitude=?, longitude=?, location_source=? WHERE company_name=? AND notebook_id=? AND project_id IS ? AND latitude IS NULL AND longitude IS NULL'
+    ).run(latitude, longitude, 'inherited', cleanCompany,notebookId,projectId);
   }
 
   return rowToContact(db.prepare('SELECT * FROM contacts WHERE id=?').get(id) as Record<string, unknown>);
@@ -518,6 +528,7 @@ export function deleteFollowUp(id: string) {
 export function createReceipt(input: {
   contactId?: string | null;
   notebookId?: string | null;
+  projectId?: string | null;
   kind: ReceiptItem['kind'];
   title: string;
   amountToman?: number | null;
@@ -534,14 +545,15 @@ export function createReceipt(input: {
   const now = Date.now();
   db.prepare(`
     INSERT INTO receipts (
-      id, contact_id, notebook_id, kind, title, amount_toman, direction,
+      id, contact_id, notebook_id, project_id, kind, title, amount_toman, direction,
       tracking_code, bank_name, card_last4, raw_text, file_data_url,
       receipt_date_text, uploaded_by, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `).run(
     id,
     input.contactId || null,
     input.notebookId || null,
+    input.projectId || null,
     input.kind,
     input.title.trim() || 'سند / رسید پرداخت',
     input.amountToman ?? null,
@@ -574,7 +586,7 @@ export function assignReceiptToContact(receiptId: string, contactId: string): Re
     return rowToReceipt(current);
   }
 
-  db.prepare('UPDATE receipts SET contact_id=?, notebook_id=? WHERE id=?').run(contactId, String(contact.notebook_id), receiptId);
+  db.prepare('UPDATE receipts SET contact_id=?, notebook_id=?, project_id=? WHERE id=?').run(contactId, String(contact.notebook_id), contact.project_id ? String(contact.project_id) : null, receiptId);
   const now = Date.now();
   if (previousContactId) {
     db.prepare('UPDATE contacts SET receipt_count=MAX(0, receipt_count-1) WHERE id=?').run(previousContactId);
@@ -603,6 +615,7 @@ export function transferContacts(input: {
     const updateStmt = db.prepare('UPDATE contacts SET notebook_id=?, project_id=?, updated_at=? WHERE id=?');
     for (const cid of input.contactIds) {
       updateStmt.run(input.targetNotebookId, input.targetProjectId, now, cid);
+      db.prepare('UPDATE receipts SET notebook_id=?, project_id=? WHERE contact_id=?').run(input.targetNotebookId,input.targetProjectId,cid);
       addInteraction({
         contactId: cid,
         authorEmail: input.actorEmail,
@@ -623,8 +636,8 @@ export function transferContacts(input: {
     .map(rowToContact);
 }
 
-export function getCallAnalytics(notebookId?: string): CallAnalyticsSummary {
-  const rows = notebookId
+export function getCallAnalytics(notebookId?: string, allowedContactIds?: Set<string>): CallAnalyticsSummary {
+  let rows = notebookId
     ? (db.prepare(`
         SELECT cl.*, c.name as contact_name, c.company_name, c.phone
         FROM call_logs cl
@@ -639,6 +652,7 @@ export function getCallAnalytics(notebookId?: string): CallAnalyticsSummary {
         ORDER BY cl.started_at DESC
       `).all() as Record<string, unknown>[]);
 
+  if (allowedContactIds) rows = rows.filter(r=>allowedContactIds.has(String(r.contact_id)));
   const byContact = new Map<
     string,
     { contactId: string; name: string; companyName: string; phone: string; callCount: number; totalSeconds: number; lastCallAt: number }

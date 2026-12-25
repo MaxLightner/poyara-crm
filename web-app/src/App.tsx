@@ -8,30 +8,14 @@ import { MapExplorer } from './components/MapExplorer';
 import { OfflineIndicator, PWAInstallButton } from './components/PWAInstallBanner';
 import { QuickCapturePanel } from './components/QuickCapturePanel';
 import { TeamVoiceBar } from './components/TeamVoiceBar';
-import { useAndroidNativeSync } from './hooks/useAndroidBridge';
+import { LoginScreen } from './components/LoginScreen';
 import { useCrmSync } from './hooks/useCrmSync';
 import type { Contact } from './types/crm';
 
 type AppTab = 'directory' | 'capture' | 'map' | 'followups';
 
 export default function App() {
-  const {
-    state,
-    loading,
-    analytics,
-    profile,
-    updateProfile,
-    refreshState,
-    wsConnected,
-    inVoiceRoom,
-    isMuted,
-    voiceError,
-    remoteStreams,
-    joinVoiceRoom,
-    leaveVoiceRoom,
-    toggleMute,
-    pinContactInVoiceRoom,
-  } = useCrmSync();
+  const {state,loading,analytics,profile,authLoading,authError,connected,login,logout,refreshState} = useCrmSync();
 
   const [activeTab, setActiveTab] = useState<AppTab>('directory');
   const [activeNotebookId, setActiveNotebookId] = useState<string>('all');
@@ -45,9 +29,6 @@ export default function App() {
     lon: number;
     label?: string;
   } | null>(null);
-
-  // Sync contacts silently to native Android SQLite backend when running inside single-icon shell
-  useAndroidNativeSync(state.contacts);
 
   // Handle Web Share Target (?share=1&text=...) & Android Caller Card deep-link (?call_phone=...)
   useEffect(() => {
@@ -80,13 +61,15 @@ export default function App() {
     }
   }, [pendingCallPhone, state.contacts]);
 
+  if (!profile) return <LoginScreen busy={authLoading} error={authError} onLogin={login}/>;
+
   const selectedContact = state.contacts.find((c) => c.id === selectedContactId) || null;
   const callingContact = state.contacts.find((c) => c.id === callingContactId) || null;
   const pendingFollowUpsCount = state.followUps.filter((f) => f.status !== 'done').length;
 
   const visibleContacts = state.contacts.filter((c) => {
     const nb = state.notebooks.find((n) => n.id === c.notebookId);
-    return !nb?.isPrivate || nb.ownerEmail === profile.email;
+    return (!nb?.isPrivate || nb.ownerEmail === profile.email) && (activeNotebookId==='all'||c.notebookId===activeNotebookId) && (activeProjectId==='all'||c.projectId===activeProjectId);
   });
 
   const handleOpenContact = (contact: Contact) => setSelectedContactId(contact.id);
@@ -109,27 +92,9 @@ export default function App() {
       <OfflineIndicator />
 
       {/* Always-accessible Top Bar with 1-tap Team Voice Call + Settings */}
-      <TeamVoiceBar
-        profile={profile}
-        onUpdateProfile={updateProfile}
-        members={state.members}
-        notebooks={state.notebooks}
-        projects={state.projects}
-        contacts={visibleContacts}
-        wsConnected={wsConnected}
-        inVoiceRoom={inVoiceRoom}
-        isMuted={isMuted}
-        voiceError={voiceError}
-        participants={state.voiceRoom.participants}
-        pinnedContactId={state.voiceRoom.pinnedContactId}
-        remoteStreams={remoteStreams}
-        onJoinVoice={joinVoiceRoom}
-        onLeaveVoice={leaveVoiceRoom}
-        onToggleMute={toggleMute}
-        onPinContact={pinContactInVoiceRoom}
-        onOpenContact={handleOpenContact}
-        onRefresh={() => refreshState()}
-      />
+      <TeamVoiceBar profile={profile} notebooks={state.notebooks} projects={state.projects} connected={connected}
+        onLogout={async()=>{ await logout();setSelectedContactId(null);setCallingContactId(null);setSharedText('');setPendingCallPhone('');setActiveNotebookId('all');setActiveProjectId('all');setActiveTab('directory'); }}
+        onRefresh={refreshState} />
 
       {/* PWA Install Prompt (shown subtly when installable) */}
       <div className="mx-auto flex max-w-4xl justify-end px-3 pt-2">
@@ -157,12 +122,15 @@ export default function App() {
                 onOpenQuickCapture={() => setActiveTab('capture')}
                 actorEmail={profile.email}
                 actorName={profile.name}
+                access={state.access}
+                isOwner={profile.role==='owner'}
                 onRefresh={() => refreshState()}
               />
             )}
 
             {activeTab === 'capture' && (
               <QuickCapturePanel
+                access={state.access}
                 notebooks={state.notebooks}
                 projects={state.projects}
                 contacts={visibleContacts}
@@ -191,7 +159,7 @@ export default function App() {
             {activeTab === 'followups' && (
               <div className="pb-20">
                 <FollowUpsAndReports
-                  followUps={state.followUps}
+                  followUps={state.followUps.filter(f=>visibleContacts.some(c=>c.id===f.contactId))}
                   contacts={visibleContacts}
                   analytics={analytics}
                   actorEmail={profile.email}

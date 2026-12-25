@@ -1,46 +1,13 @@
-import { useEffect } from 'react';
-import type { Contact } from '../types/crm';
-
-export interface PoyaraAndroidBridgeApi {
-  syncContactsJson?: (contactsJson: string) => void;
-  dialNumber?: (phone: string) => void;
-  requestCallerIdRole?: () => void;
-  getPwaUrl?: () => string;
-  setPwaUrl?: (url: string) => void;
-  isNativeShell?: () => boolean;
+interface PoyaraNativeApi {
+  postMessage: (message:string)=>void;
+  onmessage?: ((event:{data:string})=>void)|null;
 }
-
-declare global {
-  interface Window {
-    PoyaraAndroidBridge?: PoyaraAndroidBridgeApi;
-  }
+declare global { interface Window { PoyaraNative?:PoyaraNativeApi; } }
+export function isRunningInAndroidShell() {return typeof window!=='undefined'&&!!window.PoyaraNative;}
+export function sendNative(action:string,payload:Record<string,unknown>={}) {
+  if(!window.PoyaraNative)return false;
+  window.PoyaraNative.postMessage(JSON.stringify({action,...payload}));return true;
 }
-
-export function isRunningInAndroidShell(): boolean {
-  return typeof window !== 'undefined' && Boolean(window.PoyaraAndroidBridge);
-}
-
-export function useAndroidNativeSync(contacts: Contact[]) {
-  useEffect(() => {
-    const bridge = window.PoyaraAndroidBridge;
-    if (!bridge?.syncContactsJson || contacts.length === 0) return;
-
-    try {
-      const compact = contacts.map((c) => ({
-        syncId: c.syncId || c.id,
-        name: c.name,
-        phone: c.phone,
-        extraPhones: c.extraPhones,
-        company: c.companyName,
-        role: c.role,
-        note: c.note,
-        latitude: c.latitude,
-        longitude: c.longitude,
-        updatedAt: c.updatedAt,
-      }));
-      bridge.syncContactsJson(JSON.stringify(compact));
-    } catch {
-      // ignore bridge errors outside native WebView
-    }
-  }, [contacts]);
+export function dialContact(phone:string) {
+  if(!sendNative('dialNumber',{phone}))window.location.href='tel:'+phone;
 }

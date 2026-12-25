@@ -94,6 +94,7 @@ export interface ReceiptItem {
   id: string;
   contactId: string | null;
   notebookId: string | null;
+  projectId?: string | null;
   kind: 'sms_receipt' | 'photo_receipt' | 'document';
   title: string;
   amountToman: number | null;

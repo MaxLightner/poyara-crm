@@ -10,7 +10,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.webkit.GeolocationPermissions
-import android.webkit.JavascriptInterface
+import android.provider.ContactsContract
 import android.webkit.PermissionRequest
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
@@ -24,14 +24,17 @@ import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.core.content.ContextCompat
-import org.json.JSONArray
+import org.json.JSONObject
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
+import androidx.webkit.JavaScriptReplyProxy
 import java.net.URLEncoder
 
 /**
  * Single-icon Unified Shell for Poyara CRM.
  * - Frontend UI: Loads the responsive PWA so updates deploy instantly without APK rebuilds.
- * - Android Native Backend: Syncs isolated CRM contacts to CrmDb for offline CallScreeningService,
- *   captures SMS Share intents (ACTION_SEND), handles Dialer intents, Mic, Camera, and GPS.
+ * - Android bridge: explicitly selected system contact, dialer, shared text and media.
+ * - No automatic address book mirroring or protected CRM cache.
  */
 class PoyaraWebShellActivity : ComponentActivity() {
     private lateinit var webView: WebView
@@ -46,6 +49,56 @@ class PoyaraWebShellActivity : ComponentActivity() {
         return uri != null && configured.scheme == "https" && configured.host != null &&
             uri.scheme == "https" && uri.host.equals(configured.host, ignoreCase = true) &&
             (if (uri.port == -1) 443 else uri.port) == (if (configured.port == -1) 443 else configured.port)
+    }
+
+    private var pickReply: JavaScriptReplyProxy? = null
+    private val contactPicker = registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
+        val reply = pickReply
+        pickReply = null
+        val payload = JSONObject().put("type", "pickCanceled")
+        if (result.resultCode == android.app.Activity.RESULT_OK) {
+            runCatching {
+                val uri = result.data?.data ?: return@runCatching
+                val nameColumn = ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME
+                val phoneColumn = ContactsContract.CommonDataKinds.Phone.NUMBER
+                contentResolver.query(uri, arrayOf(nameColumn, phoneColumn), null, null, null)?.use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        payload.put("type", "pickedContact")
+                        payload.put("name", cursor.getString(0) ?: "")
+                        payload.put("phone", cursor.getString(1) ?: "")
+                    }
+                }
+            }
+        }
+        runCatching { reply?.postMessage(payload.toString()) }
+    }
+
+    private fun installBridge(view: WebView) {
+        val configured = Uri.parse(currentPwaUrl())
+        if (!isTrustedUrl(configured) || !WebViewFeature.isFeatureSupported(WebViewFeature.WEB_MESSAGE_LISTENER)) return
+        val origin = "https://" + configured.host + if (configured.port in 1..65535 && configured.port != 443) ":" + configured.port else ""
+        WebViewCompat.addWebMessageListener(view, "PoyaraNative", setOf(origin)) { _, message, sourceOrigin, isMainFrame, reply ->
+            if (isMainFrame && isTrustedUrl(sourceOrigin)) {
+                runCatching {
+                    val payload = JSONObject(message.data.orEmpty())
+                    when (payload.optString("action")) {
+                        "pickContact" -> if (pickReply == null) {
+                            pickReply = reply
+                            try {
+                                contactPicker.launch(Intent(Intent.ACTION_PICK, ContactsContract.CommonDataKinds.Phone.CONTENT_URI))
+                            } catch (e: Exception) {
+                                pickReply = null
+                                reply.postMessage(JSONObject().put("type", "pickCanceled").toString())
+                            }
+                        }
+                        "dialNumber" -> {
+                            val number = payload.optString("phone").trim()
+                            if (number.matches(Regex("^[+]?\\d{5,16}$"))) startActivity(Intent(Intent.ACTION_DIAL, Uri.fromParts("tel", number, null)))
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private val fileChooserLauncher = registerForActivityResult(
@@ -80,7 +133,7 @@ class PoyaraWebShellActivity : ComponentActivity() {
             settings.allowFileAccess = false
             settings.allowContentAccess = false
 
-            addJavascriptInterface(PoyaraAndroidBridge(), "PoyaraAndroidBridge")
+            installBridge(this)
 
             webViewClient = object : WebViewClient() {
                 override fun shouldOverrideUrlLoading(
@@ -193,8 +246,7 @@ class PoyaraWebShellActivity : ComponentActivity() {
               <div class="card">
                 <h2>پویارا CRM</h2>
                 <p>آدرس امن رابط وب هنوز تنظیم نشده یا سرور در دسترس نیست. داده‌های بومی این نسخه آزمایشی جدا هستند.</p>
-                <button class="primary" onclick="window.PoyaraAndroidBridge && window.PoyaraAndroidBridge.retryConnection()">تلاش مجدد</button>
-                <button class="secondary" onclick="window.PoyaraAndroidBridge && window.PoyaraAndroidBridge.openOfflineMap()">نقشه آفلاین مشتریان</button>
+                <p>پس از اتصال، برنامه را دوباره باز کنید.</p>
               </div>
             </body>
             </html>
@@ -255,128 +307,4 @@ class PoyaraWebShellActivity : ComponentActivity() {
         }
     }
 
-    inner class PoyaraAndroidBridge {
-        @JavascriptInterface
-        fun isNativeShell(): Boolean = true
-
-        @JavascriptInterface
-        fun getPwaUrl(): String = currentPwaUrl()
-
-        @JavascriptInterface
-        fun retryConnection() {
-            val target = lastRequestedUrl.ifBlank { currentPwaUrl() }
-            if (isTrustedUrl(Uri.parse(target))) runOnUiThread { showingOfflinePage = false; webView.loadUrl(target) }
-        }
-
-        @JavascriptInterface
-        fun openOfflineMap() {
-            runOnUiThread {
-                startActivity(Intent(this@PoyaraWebShellActivity, OfflineMapActivity::class.java))
-            }
-        }
-
-        @JavascriptInterface
-        fun dialNumber(phone: String) {
-            val cleaned = phone.trim()
-            if (cleaned.isNotEmpty()) {
-                runOnUiThread {
-                    startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:$cleaned")))
-                }
-            }
-        }
-
-        @JavascriptInterface
-        fun requestCallerIdRole() {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val roleManager = getSystemService(RoleManager::class.java)
-                if (roleManager != null && roleManager.isRoleAvailable(RoleManager.ROLE_CALL_SCREENING)) {
-                    if (!roleManager.isRoleHeld(RoleManager.ROLE_CALL_SCREENING)) {
-                        runOnUiThread {
-                            roleLauncher.launch(
-                                roleManager.createRequestRoleIntent(RoleManager.ROLE_CALL_SCREENING)
-                            )
-                        }
-                    } else {
-                        runOnUiThread {
-                            Toast.makeText(
-                                this@PoyaraWebShellActivity,
-                                "کارت تماس پویارا از قبل فعال است",
-                                Toast.LENGTH_SHORT
-                            ).show()
-                        }
-                    }
-                }
-            }
-        }
-
-        /**
-         * Mirrors isolated CRM contacts from PWA into local Android CrmDb
-         * so CrmCallScreeningService works offline during incoming phone calls.
-         * Never accesses or writes Android ContactsContract.
-         */
-        @JavascriptInterface
-        fun syncContactsJson(contactsJson: String) {
-            runCatching {
-                val arr = JSONArray(contactsJson)
-                CrmDb(applicationContext).use { db ->
-                    val sqlDb = db.writableDatabase
-                    sqlDb.beginTransaction()
-                    try {
-                        val allExisting = db.all()
-                        val existingBySyncId = allExisting.associateBy { it.syncId }
-                        val existingByPhone = allExisting
-                            .mapNotNull { entry ->
-                                val norm = normalizePhone(entry.phone)
-                                if (norm.isNotBlank()) norm to entry else null
-                            }
-                            .toMap()
-
-                        for (i in 0 until arr.length()) {
-                            val obj = arr.optJSONObject(i) ?: continue
-                            val syncId = obj.optString("syncId").trim()
-                            if (syncId.isBlank()) continue
-                            val incomingPhone = normalizePhone(obj.optString("phone"))
-                            val existing = existingBySyncId[syncId] ?: existingByPhone[incomingPhone]
-
-                            val extraArr = obj.optJSONArray("extraPhones")
-                            val extraPhones = buildList {
-                                if (extraArr != null) {
-                                    for (j in 0 until extraArr.length()) {
-                                        val p = extraArr.optString(j).trim()
-                                        if (p.isNotBlank()) add(p)
-                                    }
-                                }
-                            }
-                            val savedId = db.save(
-                                id = existing?.id ?: 0L,
-                                name = obj.optString("name"),
-                                phone = incomingPhone.ifBlank { obj.optString("phone") },
-                                note = obj.optString("note"),
-                                tags = existing?.tags ?: emptySet(),
-                                company = obj.optString("company"),
-                                groupId = existing?.groupId,
-                                extraPhones = extraPhones,
-                                role = obj.optString("role"),
-                                category = existing?.category ?: "",
-                                syncId = syncId
-                            )
-                            if (existing != null && existing.syncId != syncId) {
-                                db.adoptSyncId(savedId, syncId)
-                            }
-                            if (!obj.isNull("latitude") && !obj.isNull("longitude")) {
-                                val lat = obj.optDouble("latitude")
-                                val lon = obj.optDouble("longitude")
-                                if (!lat.isNaN() && !lon.isNaN() && lat in -90.0..90.0 && lon in -180.0..180.0) {
-                                    db.setLocation(savedId, lat, lon, "pwa_sync")
-                                }
-                            }
-                        }
-                        sqlDb.setTransactionSuccessful()
-                    } finally {
-                        sqlDb.endTransaction()
-                    }
-                }
-            }
-        }
-    }
 }

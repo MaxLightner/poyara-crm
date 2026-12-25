@@ -12,6 +12,8 @@ import {
   Search,
 } from 'lucide-react';
 import type { Contact, Notebook, Project } from '../types/crm';
+import { canWrite,type AccessMap } from '../hooks/useCrmSync';
+import { SelectedContactImport } from './SelectedContactImport';
 import {
   computeInteractionScore,
   evaluateCallableStatus,
@@ -32,6 +34,8 @@ interface ContactsDirectoryProps {
   onOpenQuickCapture: () => void;
   actorEmail: string;
   actorName: string;
+  access:AccessMap;
+  isOwner:boolean;
   onRefresh: () => Promise<void>;
 }
 
@@ -49,8 +53,13 @@ export function ContactsDirectory({
   onOpenQuickCapture,
   actorEmail,
   actorName,
+  access,
+  isOwner,
   onRefresh,
 }: ContactsDirectoryProps) {
+  const [importContacts,setImportContacts]=useState(false);
+  const [feedback,setFeedback]=useState('');
+  const hasWrite=Object.values(access.notebookRoles).some(canWrite)||Object.values(access.projectRoles).some(canWrite);
   const [groupByCompany, setGroupByCompany] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [transferMode, setTransferMode] = useState(false);
@@ -61,7 +70,7 @@ export function ContactsDirectory({
 
   const [showNewNotebook, setShowNewNotebook] = useState(false);
   const [newNbName, setNewNbName] = useState('');
-  const [newNbPrivate, setNewNbPrivate] = useState(false);
+  const [newNbPrivate, setNewNbPrivate] = useState(!isOwner);
   const [showNewProject, setShowNewProject] = useState(false);
   const [newProjName, setNewProjName] = useState('');
 
@@ -145,18 +154,18 @@ export function ContactsDirectory({
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         name: newNbName.trim(),
-        isPrivate: newNbPrivate,
+        isPrivate: isOwner ? newNbPrivate : true,
         ownerEmail: actorEmail,
       }),
     });
     if (res.ok) {
       const { notebook } = (await res.json()) as { notebook: Notebook };
       setNewNbName('');
-      setNewNbPrivate(false);
+      setNewNbPrivate(!isOwner);
       setShowNewNotebook(false);
       await onRefresh();
-      onSelectNotebook(notebook.id);
-    }
+      onSelectNotebook(notebook.id);onSelectProject('all');
+    } else setFeedback((await res.json()).error||'ساخت دفترچه انجام نشد');
   };
 
   const handleCreateProject = async (e: React.FormEvent) => {
@@ -173,7 +182,7 @@ export function ContactsDirectory({
       setShowNewProject(false);
       await onRefresh();
       onSelectProject(project.id);
-    }
+    } else setFeedback((await res.json()).error||'ساخت پروژه انجام نشد');
   };
 
   const handleBatchTransfer = async () => {
@@ -195,7 +204,7 @@ export function ContactsDirectory({
         setSelectedIds([]);
         setTransferMode(false);
         await onRefresh();
-      }
+      } else setFeedback((await res.json()).error||'انتقال انجام نشد');
     } finally {
       setTransferBusy(false);
     }
@@ -357,7 +366,8 @@ export function ContactsDirectory({
           <label className="flex items-center gap-1 text-xs text-[#4F6573]">
             <input
               type="checkbox"
-              checked={newNbPrivate}
+              checked={isOwner ? newNbPrivate : true}
+              disabled={!isOwner}
               onChange={(e) => setNewNbPrivate(e.target.checked)}
               className="accent-[#08685F]"
             />
@@ -395,6 +405,7 @@ export function ContactsDirectory({
           ))}
           <button
             type="button"
+            disabled={access.notebookRoles[activeNotebookId]!=='admin'}
             onClick={() => setShowNewProject((v) => !v)}
             className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-dashed border-[#08685F]/50 px-2.5 py-1 text-[11px] text-[#08685F]"
           >
@@ -419,6 +430,9 @@ export function ContactsDirectory({
         </form>
       )}
 
+      {hasWrite&&<button type="button" onClick={()=>setImportContacts(true)} className="flex items-center gap-2 rounded-xl bg-[#D8F3E9] px-3 py-3 text-base font-semibold text-[#08685F]"><Plus size={20}/> وارد کردن مخاطبان انتخابی</button>}
+      {feedback&&<p role="alert" className="text-sm text-[#CC3039]">{feedback}</p>}
+      {importContacts&&<SelectedContactImport notebooks={notebooks} projects={projects} access={access} activeNotebookId={activeNotebookId} activeProjectId={activeProjectId} onClose={()=>setImportContacts(false)} onRefresh={onRefresh}/>}
       {/* Search + Compact Company/Transfer Toggles */}
       <div className="flex items-center gap-2">
         <div className="relative flex-1">
@@ -545,6 +559,7 @@ export function ContactsDirectory({
       {/* Floating Voice/Quick Capture Button */}
       <button
         type="button"
+        disabled={!hasWrite}
         onClick={onOpenQuickCapture}
         data-testid="fab-quick-capture"
         aria-label="ثبت سریع صوتی"

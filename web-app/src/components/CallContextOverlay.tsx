@@ -1,3 +1,4 @@
+import { dialContact } from '../hooks/useAndroidBridge';
 import { useEffect, useState } from 'react';
 import {
   CalendarClock,
@@ -150,11 +151,7 @@ export function CallContextOverlay({
               <button
                 type="button"
                 onClick={() => {
-                  if (window.PoyaraAndroidBridge?.dialNumber) {
-                    window.PoyaraAndroidBridge.dialNumber(contact.phone);
-                  } else {
-                    window.location.href = `tel:${contact.phone}`;
-                  }
+                  dialContact(contact.phone);
                 }}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-[#08685F] px-3 py-1.5 text-xs font-semibold text-white hover:bg-[#06524b]"
               >

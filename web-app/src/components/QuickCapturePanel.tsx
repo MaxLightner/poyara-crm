@@ -11,6 +11,7 @@ import {
   Sparkles,
   Square,
 } from 'lucide-react';
+import { canWrite, type AccessMap } from '../hooks/useCrmSync';
 import type { Contact, Notebook, Project } from '../types/crm';
 import { readAndCompressFileDataUrl } from '../utils/imageCompress';
 import {
@@ -21,6 +22,7 @@ import {
 import { MapExplorer } from './MapExplorer';
 
 interface QuickCapturePanelProps {
+  access: AccessMap;
   notebooks: Notebook[];
   projects: Project[];
   contacts: Contact[];
@@ -46,6 +48,7 @@ interface SpeechRecognitionInstance {
 }
 
 export function QuickCapturePanel({
+  access,
   notebooks,
   projects,
   contacts,
@@ -120,20 +123,21 @@ export function QuickCapturePanel({
   const resolvedPhone = manualPhone.trim() || aiExtracted?.phones?.[0] || autoVoice?.phones?.[0] || '';
   const resolvedCompany = manualCompany.trim() || aiExtracted?.companyName || autoVoice?.companyName || '';
   const resolvedRole = manualRole.trim() || aiExtracted?.role || autoVoice?.role || '';
-  const resolvedNotebook = useMemo(() => {
-    const hint = aiExtracted?.notebookSuggestion || autoVoice?.notebookHint;
-    if (hint) {
-      const found = notebooks.find((n) => n.name.includes(hint));
-      if (found) return found;
-    }
-    return notebooks.find((n) => n.id === selectedNotebookId) || notebooks[0];
-  }, [aiExtracted, autoVoice, notebooks, selectedNotebookId]);
-
+  const writableProjects = projects.filter(p => canWrite(access.projectRoles[p.id]));
+  const writableNotebooks = notebooks.filter(n => canWrite(access.notebookRoles[n.id]) || writableProjects.some(p => p.notebookId === n.id));
+  const resolvedNotebook = writableNotebooks.find(n => n.id === selectedNotebookId);
+  const canSave = !!resolvedNotebook && (selectedProjectId
+    ? writableProjects.some(p => p.id === selectedProjectId && p.notebookId === selectedNotebookId)
+    : canWrite(access.notebookRoles[selectedNotebookId]));
   useEffect(() => {
-    if (notebooks.length > 0 && !notebooks.some((n) => n.id === selectedNotebookId)) {
-      setSelectedNotebookId(notebooks[0].id);
+    if (!resolvedNotebook) {
+      const next = writableNotebooks[0];
+      setSelectedNotebookId(next?.id || '');
+      setSelectedProjectId(next && !canWrite(access.notebookRoles[next.id]) ? writableProjects.find(p=>p.notebookId===next.id)?.id || '' : '');
+    } else if (!canSave) {
+      setSelectedProjectId(canWrite(access.notebookRoles[selectedNotebookId]) ? '' : writableProjects.find(p=>p.notebookId===selectedNotebookId)?.id || '');
     }
-  }, [notebooks, selectedNotebookId]);
+  }, [notebooks, projects, access, selectedNotebookId, selectedProjectId]);
 
   const resolvedFollowUpTitle = aiExtracted?.followUpTitle || autoVoice?.followUpTitle || '';
   const resolvedFollowUpTime = aiExtracted?.followUpTime || autoVoice?.followUpTime || null;
@@ -253,23 +257,26 @@ export function QuickCapturePanel({
   };
 
   const handleSave = async () => {
+    if (!canSave) { setSavedNotice("مقصد مجاز را انتخاب کنید"); return; }
     if (!rawInput.trim() && !manualName.trim() && !manualPhone.trim() && !imagePreview) return;
     setSaving(true);
     setSavedNotice('');
     try {
       // If bank SMS detected and target selected (or standalone), archive directly as receipt
       if (autoSms?.isLikelyReceipt) {
-        await fetch('/api/receipts', {
+        const receiptRes = await fetch('/api/receipts', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             contactId: smsTargetContactId || null,
-            notebookId: resolvedNotebook?.id || selectedNotebookId,
+            notebookId: selectedNotebookId,
+            projectId: selectedProjectId || null,
             kind: 'sms_receipt',
             rawText: rawInput.trim(),
             uploadedBy: actorName,
           }),
         });
+        if (!receiptRes.ok) throw new Error('receipt failed');
         setRawInput('');
         setSmsTargetContactId('');
         await onRefresh();
@@ -348,6 +355,8 @@ export function QuickCapturePanel({
       setAiExtracted(null);
       await onRefresh();
       setSavedNotice('پرونده مرتب و ذخیره شد ✓');
+    } catch {
+      setSavedNotice('ذخیره کامل نشد؛ دسترسی و اتصال را بررسی کنید.');
     } finally {
       setSaving(false);
     }
@@ -538,7 +547,7 @@ export function QuickCapturePanel({
               }}
               className="rounded-lg border border-[#D7E0DF] bg-white px-2 py-1.5 text-xs"
             >
-              {notebooks.map((nb) => (
+              {writableNotebooks.map((nb) => (
                 <option key={nb.id} value={nb.id}>
                   {nb.name}
                 </option>
@@ -549,8 +558,8 @@ export function QuickCapturePanel({
               onChange={(e) => setSelectedProjectId(e.target.value)}
               className="rounded-lg border border-[#D7E0DF] bg-white px-2 py-1.5 text-xs"
             >
-              <option value="">بدون پروژه</option>
-              {projects
+              {canWrite(access.notebookRoles[selectedNotebookId]) && <option value="">بدون پروژه</option>}
+              {writableProjects
                 .filter((p) => p.notebookId === selectedNotebookId)
                 .map((p) => (
                   <option key={p.id} value={p.id}>
@@ -585,7 +594,7 @@ export function QuickCapturePanel({
         {hasContent ? (
           <button
             type="button"
-            disabled={saving}
+            disabled={saving || !canSave}
             onClick={handleSave}
             data-testid="quick-save-btn"
             aria-label="ذخیره پرونده"

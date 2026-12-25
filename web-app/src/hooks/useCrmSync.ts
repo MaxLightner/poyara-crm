@@ -1,375 +1,90 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import type {
-  CallAnalyticsSummary,
-  CallLog,
-  Contact,
-  FollowUp,
-  InteractionLog,
-  Notebook,
-  Project,
-  ReceiptItem,
-  TeamMember,
-} from '../types/crm';
+import type { CallAnalyticsSummary, CallLog, Contact, FollowUp, InteractionLog, Notebook, Project, ReceiptItem, TeamMember } from '../types/crm';
 
-export interface VoiceParticipant {
-  peerId: string;
-  email: string;
-  name: string;
-  muted: boolean;
-  joinedAt: number;
-}
-
+export type ScopeRole = 'viewer'|'editor'|'admin';
+export interface AccessMap { notebookRoles: Record<string, ScopeRole|null>; projectRoles: Record<string,ScopeRole|null> }
+export interface LocalUserProfile { email:string; name:string; role:'owner'|'member' }
 export interface CrmAppState {
-  notebooks: Notebook[];
-  projects: Project[];
-  contacts: Contact[];
-  interactions: InteractionLog[];
-  callLogs: CallLog[];
-  followUps: FollowUp[];
-  receipts: ReceiptItem[];
-  members: TeamMember[];
-  voiceRoom: {
-    participants: VoiceParticipant[];
-    pinnedContactId: string | null;
-  };
+  notebooks:Notebook[]; projects:Project[]; contacts:Contact[]; interactions:InteractionLog[];
+  callLogs:CallLog[]; followUps:FollowUp[]; receipts:ReceiptItem[]; members:TeamMember[];
+  access:AccessMap;
 }
-
-const CACHE_KEY = 'poyara_crm_state_cache_v2';
-const USER_KEY = 'poyara_user_profile_v2';
-
-export interface LocalUserProfile {
-  email: string;
-  name: string;
-  role: string;
-}
-
-export function loadSavedProfile(): LocalUserProfile {
-  try {
-    const raw = localStorage.getItem(USER_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as Partial<LocalUserProfile>;
-      if (parsed.email) {
-        return {
-          email: parsed.email,
-          name: parsed.name || 'همکار تیم',
-          role: parsed.role || 'مدیر پروژه',
-        };
-      }
-    }
-  } catch {
-    // ignore storage errors
-  }
-  return { email: 'demo@example.invalid', name: 'مدیر تیم (شما)', role: 'مدیر پروژه' };
-}
+const emptyState=():CrmAppState=>({notebooks:[],projects:[],contacts:[],interactions:[],callLogs:[],followUps:[],receipts:[],members:[],access:{notebookRoles:{},projectRoles:{}}});
+export const canWrite=(role?:ScopeRole|null)=>role==='editor'||role==='admin';
 
 export function useCrmSync() {
-  const [profile, setProfile] = useState<LocalUserProfile>(() => loadSavedProfile());
-  const [state, setState] = useState<CrmAppState>(() => {
+  const [profile,setProfile]=useState<LocalUserProfile|null>(null);
+  const [state,setState]=useState<CrmAppState>(emptyState);
+  const [loading,setLoading]=useState(true);
+  const [authLoading,setAuthLoading]=useState(true);
+  const [authError,setAuthError]=useState('');
+  const [analytics,setAnalytics]=useState<CallAnalyticsSummary|null>(null);
+  const [connected,setConnected]=useState(false);
+  const generation=useRef(0);
+  const requestSequence=useRef(0);
+  const clear=useCallback(()=>{
+    generation.current++;setProfile(null);setState(emptyState());setAnalytics(null);setConnected(false);setLoading(false);
+  },[]);
+  const refreshState=useCallback(async()=>{
+    const stamp=generation.current, sequence=++requestSequence.current;
+    const current=()=>stamp===generation.current && sequence===requestSequence.current;
     try {
-      const cached = localStorage.getItem(CACHE_KEY);
-      if (cached) return JSON.parse(cached) as CrmAppState;
+      const res=await fetch('/api/state',{cache:'no-store'});
+      if(stamp!==generation.current)return;
+      if(res.status===401){clear();return;}
+      if(!res.ok)throw new Error('ارتباط برقرار نشد');
+      const next=await res.json() as CrmAppState;
+      if(current()){setState(next);setConnected(true);}
+      const stats=await fetch('/api/analytics/calls',{cache:'no-store'});
+      if(stats.status===401 && stamp===generation.current){clear();return;}
+      if(stats.ok && current()){
+        const result=await stats.json() as CallAnalyticsSummary;
+        if(current())setAnalytics(result);
+      }
     } catch {
-      // ignore
-    }
-    return {
-      notebooks: [],
-      projects: [],
-      contacts: [],
-      interactions: [],
-      callLogs: [],
-      followUps: [],
-      receipts: [],
-      members: [],
-      voiceRoom: { participants: [], pinnedContactId: null },
-    };
-  });
-  const [loading, setLoading] = useState(true);
-  const [analytics, setAnalytics] = useState<CallAnalyticsSummary | null>(null);
-  const [wsConnected, setWsConnected] = useState(false);
-  const [myPeerId, setMyPeerId] = useState<string>('');
-  const [inVoiceRoom, setInVoiceRoom] = useState(false);
-  const [isMuted, setIsMuted] = useState(false);
-  const [voiceError, setVoiceError] = useState('');
-  const [remoteStreams, setRemoteStreams] = useState<Record<string, MediaStream>>({});
+      // Fail closed: stale protected records are not rendered or cached while disconnected.
+      if(current()){setState(emptyState());setAnalytics(null);setConnected(false);}
+    } finally{if(current())setLoading(false);}
+  },[clear]);
 
-  const wsRef = useRef<WebSocket | null>(null);
-  const localStreamRef = useRef<MediaStream | null>(null);
-  const peersRef = useRef<Map<string, RTCPeerConnection>>(new Map());
+  useEffect(()=>{
+    // Remove old preview's unencrypted, unscoped cache once and never write protected state to localStorage.
+    try { localStorage.removeItem('poyara_crm_state_cache_v2');localStorage.removeItem('poyara_user_profile_v2'); } catch {}
+    let live=true;
+    fetch('/api/auth/session',{cache:'no-store'}).then(async r=>{
+      if(live&&r.ok){const data=await r.json();if(live)setProfile(data.user);}
+    }).catch(()=>{}).finally(()=>{if(live)setAuthLoading(false);});
+    return ()=>{live=false;};
+  },[]);
 
-  const refreshState = useCallback(async (notebookIdForStats?: string) => {
-    try {
-      const res = await fetch('/api/state');
-      if (res.ok) {
-        const data = (await res.json()) as CrmAppState;
-        setState(data);
-        try {
-          localStorage.setItem(CACHE_KEY, JSON.stringify(data));
-        } catch {
-          // ignore quota
-        }
-      }
-      const statUrl = notebookIdForStats
-        ? `/api/analytics/calls?notebookId=${encodeURIComponent(notebookIdForStats)}`
-        : '/api/analytics/calls';
-      const statRes = await fetch(statUrl);
-      if (statRes.ok) {
-        setAnalytics((await statRes.json()) as CallAnalyticsSummary);
-      }
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
+  useEffect(()=>{
+    if(!profile)return;
+    setLoading(true);
     refreshState();
-  }, [refreshState]);
+    const timer=window.setInterval(()=>{if(document.visibilityState==='visible')refreshState();},12000);
+    const resume=()=>{if(document.visibilityState==='visible')refreshState();};
+    document.addEventListener('visibilitychange',resume);
+    return ()=>{window.clearInterval(timer);document.removeEventListener('visibilitychange',resume);};
+  },[profile?.email,refreshState]);
 
-  const createPeerConnection = useCallback((remotePeerId: string, initiator: boolean) => {
-    const existing = peersRef.current.get(remotePeerId);
-    if (existing) existing.close();
-
-    const pc = new RTCPeerConnection({
-      iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
-    });
-
-    if (localStreamRef.current) {
-      for (const track of localStreamRef.current.getTracks()) {
-        pc.addTrack(track, localStreamRef.current);
-      }
-    }
-
-    pc.ontrack = (event) => {
-      const stream = event.streams[0];
-      if (stream) {
-        setRemoteStreams((prev) => ({ ...prev, [remotePeerId]: stream }));
-      }
-    };
-
-    pc.onicecandidate = (event) => {
-      if (event.candidate && wsRef.current?.readyState === WebSocket.OPEN) {
-        wsRef.current.send(
-          JSON.stringify({
-            type: 'voice:signal',
-            targetPeerId: remotePeerId,
-            signal: { candidate: event.candidate },
-          })
-        );
-      }
-    };
-
-    peersRef.current.set(remotePeerId, pc);
-
-    if (initiator) {
-      pc.createOffer()
-        .then((offer) => pc.setLocalDescription(offer))
-        .then(() => {
-          if (wsRef.current?.readyState === WebSocket.OPEN && pc.localDescription) {
-            wsRef.current.send(
-              JSON.stringify({
-                type: 'voice:signal',
-                targetPeerId: remotePeerId,
-                signal: { sdp: pc.localDescription },
-              })
-            );
-          }
-        })
-        .catch(() => {
-          // ignore offer failure
-        });
-    }
-    return pc;
-  }, []);
-
-  useEffect(() => {
-    let closed = false;
-    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
-
-    function connect() {
-      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const ws = new WebSocket(`${proto}//${window.location.host}/ws`);
-      wsRef.current = ws;
-
-      ws.onopen = () => {
-        setWsConnected(true);
-        ws.send(
-          JSON.stringify({
-            type: 'auth:identify',
-            email: profile.email,
-            name: profile.name,
-          })
-        );
-      };
-
-      ws.onmessage = async (event) => {
-        try {
-          const msg = JSON.parse(event.data);
-          if (msg.type === 'ws:welcome') {
-            setMyPeerId(msg.peerId);
-            setState((prev) => ({
-              ...prev,
-              voiceRoom: {
-                participants: msg.participants || [],
-                pinnedContactId: msg.pinnedContactId || null,
-              },
-            }));
-          } else if (msg.type === 'sync:updated') {
-            refreshState();
-          } else if (msg.type === 'voice:participants') {
-            setState((prev) => ({
-              ...prev,
-              voiceRoom: {
-                participants: msg.participants || [],
-                pinnedContactId: msg.pinnedContactId ?? null,
-              },
-            }));
-          } else if (msg.type === 'voice:error') {
-            setVoiceError(msg.message || 'خطا در اتاق صوتی');
-          } else if (msg.type === 'voice:peer_joined') {
-            if (localStreamRef.current && msg.peerId) {
-              createPeerConnection(msg.peerId, true);
-            }
-          } else if (msg.type === 'voice:peer_left') {
-            const pc = peersRef.current.get(msg.peerId);
-            if (pc) {
-              pc.close();
-              peersRef.current.delete(msg.peerId);
-            }
-            setRemoteStreams((prev) => {
-              const copy = { ...prev };
-              delete copy[msg.peerId];
-              return copy;
-            });
-          } else if (msg.type === 'voice:signal' && msg.fromPeerId && msg.signal) {
-            const fromPeerId = String(msg.fromPeerId);
-            let pc = peersRef.current.get(fromPeerId);
-            if (!pc) {
-              pc = createPeerConnection(fromPeerId, false);
-            }
-            if (msg.signal.sdp) {
-              await pc.setRemoteDescription(new RTCSessionDescription(msg.signal.sdp));
-              if (msg.signal.sdp.type === 'offer') {
-                const answer = await pc.createAnswer();
-                await pc.setLocalDescription(answer);
-                ws.send(
-                  JSON.stringify({
-                    type: 'voice:signal',
-                    targetPeerId: fromPeerId,
-                    signal: { sdp: pc.localDescription },
-                  })
-                );
-              }
-            } else if (msg.signal.candidate) {
-              await pc.addIceCandidate(new RTCIceCandidate(msg.signal.candidate));
-            }
-          }
-        } catch {
-          // ignore ws parse error
-        }
-      };
-
-      ws.onclose = () => {
-        setWsConnected(false);
-        if (!closed) {
-          reconnectTimer = setTimeout(connect, 2500);
-        }
-      };
-    }
-
-    const initialTimer = setTimeout(connect, 50);
-    return () => {
-      closed = true;
-      clearTimeout(initialTimer);
-      if (reconnectTimer) clearTimeout(reconnectTimer);
-      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-        wsRef.current.close();
-      } else if (wsRef.current) {
-        wsRef.current.onopen = null;
-        wsRef.current.onclose = null;
-        wsRef.current.close();
-      }
-    };
-  }, [profile.email, profile.name, refreshState, createPeerConnection]);
-
-  const updateProfile = async (next: LocalUserProfile) => {
-    setProfile(next);
-    try {
-      localStorage.setItem(USER_KEY, JSON.stringify(next));
-    } catch {
-      // ignore
-    }
-    await fetch('/api/auth/session', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(next),
-    });
-    if (wsRef.current?.readyState === WebSocket.OPEN) {
-      wsRef.current.send(
-        JSON.stringify({ type: 'auth:identify', email: next.email, name: next.name })
-      );
-    }
-    await refreshState();
+  const login=async(email:string,password:string)=>{
+    generation.current++;setAuthError('');setState(emptyState());setAnalytics(null);setAuthLoading(true);
+    try{
+      const r=await fetch('/api/auth/login',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({email,password})});
+      const data=await r.json();
+      if(!r.ok)throw new Error(data.error||'ورود انجام نشد');
+      setProfile(data.user);
+    }catch(e){setAuthError(e instanceof Error?e.message:'ورود انجام نشد');clear();}
+    finally{setAuthLoading(false);}
   };
-
-  const joinVoiceRoom = async () => {
-    setVoiceError('');
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true, video: false });
-      localStreamRef.current = stream;
-      setInVoiceRoom(true);
-      setIsMuted(false);
-      wsRef.current?.send(
-        JSON.stringify({
-          type: 'voice:join',
-          email: profile.email,
-          name: profile.name,
-          muted: false,
-        })
-      );
-    } catch {
-      setVoiceError('دسترسی میکروفون برای تماس گروهی داده نشد؛ مجوز مرورگر را بررسی کنید.');
-    }
+  const logout=async()=>{
+    // Hide private state immediately; if the server logout fails, report that the session may still exist.
+    clear();
+    setAuthError('');
+    try{
+      const r=await fetch('/api/auth/logout',{method:'POST'});
+      if(!r.ok)throw new Error('خروج از سرور انجام نشد');
+    }catch{setAuthError('اطلاعات از صفحه پاک شد؛ خروج سرور را پس از اتصال دوباره انجام دهید.');}
   };
-
-  const leaveVoiceRoom = () => {
-    wsRef.current?.send(JSON.stringify({ type: 'voice:leave' }));
-    localStreamRef.current?.getTracks().forEach((t) => t.stop());
-    localStreamRef.current = null;
-    for (const pc of peersRef.current.values()) pc.close();
-    peersRef.current.clear();
-    setRemoteStreams({});
-    setInVoiceRoom(false);
-    setIsMuted(false);
-  };
-
-  const toggleMute = () => {
-    const nextMuted = !isMuted;
-    localStreamRef.current?.getAudioTracks().forEach((track) => {
-      track.enabled = !nextMuted;
-    });
-    setIsMuted(nextMuted);
-    wsRef.current?.send(JSON.stringify({ type: 'voice:mute', muted: nextMuted }));
-  };
-
-  const pinContactInVoiceRoom = (contactId: string | null) => {
-    wsRef.current?.send(JSON.stringify({ type: 'voice:pin_contact', contactId }));
-  };
-
-  return {
-    state,
-    loading,
-    analytics,
-    profile,
-    updateProfile,
-    refreshState,
-    wsConnected,
-    myPeerId,
-    inVoiceRoom,
-    isMuted,
-    voiceError,
-    remoteStreams,
-    joinVoiceRoom,
-    leaveVoiceRoom,
-    toggleMute,
-    pinContactInVoiceRoom,
-  };
+  return {state,loading,analytics,profile,authLoading,authError,connected,login,logout,refreshState};
 }
